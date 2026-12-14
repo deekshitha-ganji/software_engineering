@@ -1,0 +1,491 @@
+Process Synchronization: Key Points as Questions and Answers
+Overview
+This document turns Chapter 5 (Process Synchronization) of your notes into questions and answers, with code snippets wherever the chapter relies on them. Each topic opens with a question, followed by a detailed explanation, so you can test yourself first and then check the answer.
+1.	Background: the race condition
+2.	The critical-section problem
+3.	Peterson’s solution
+4.	Synchronization hardware: test_and_set() and compare_and_swap()
+5.	Mutex locks
+6.	Semaphores
+7.	Classic problems: bounded buffer, readers–writers, dining philosophers
+8.	Monitors
+Note: in your file the code for Peterson’s solution (Figure 5.2) and the monitor figures were images or garbled, so those snippets are rewritten from the chapter’s own description. They follow the textbook’s standard form.
+
+1. Background: The Race Condition
+Q1. Why can concurrent execution corrupt shared data?
+A process can be interrupted at any point in its instruction stream, and the core can be given to another process. Two instruction streams can also run truly in parallel on separate cores. So one process may only partly finish before another runs, and when several processes share data, its integrity can be damaged. The chapter shows this with the producer–consumer problem and the bounded buffer, using a shared integer counter, initially 0. It is incremented when an item is added and decremented when one is removed. This fixes the earlier limit of BUFFER_SIZE - 1 items.
+Producer:
+while (true) {
+    /* produce an item in next_produced */
+    while (counter == BUFFER_SIZE)
+        ; /* do nothing */
+    buffer[in] = next_produced;
+    in = (in + 1) % BUFFER_SIZE;
+    counter++;
+}
+Consumer:
+while (true) {
+    while (counter == 0)
+        ; /* do nothing */
+    next_consumed = buffer[out];
+    out = (out + 1) % BUFFER_SIZE;
+    counter--;
+    /* consume the item in next_consumed */
+}
+Each routine is correct on its own, but they may not work correctly when run concurrently.
+Q2. How exactly can counter end up wrong?
+If counter is 5 and the producer and consumer run counter++ and counter-- concurrently, the result may be 4, 5 or 6, but only 5 is correct. The reason is that each statement is several machine instructions:
+counter++                          counter--
+register1 = counter                register2 = counter
+register1 = register1 + 1          register2 = register2 - 1
+counter = register1                counter = register2
+register1 and register2 may be the same physical register, but the interrupt handler saves and restores its contents. Concurrent execution is equivalent to running these low-level steps interleaved in some arbitrary order, with the order inside each high-level statement preserved. One bad interleaving:
+T0: producer  register1 = counter          {register1 = 5}
+T1: producer  register1 = register1 + 1    {register1 = 6}
+T2: consumer  register2 = counter          {register2 = 5}
+T3: consumer  register2 = register2 - 1    {register2 = 4}
+T4: producer  counter = register1          {counter = 6}
+T5: consumer  counter = register2          {counter = 4}
+The result is counter == 4, claiming four full buffers when five are full. Swapping T4 and T5 gives counter == 6.
+Q3. What is a race condition?
+It is a situation where several processes access and manipulate the same data concurrently and the outcome depends on the particular order of the accesses. To guard against it, only one process at a time may manipulate the variable, which means the processes must be synchronized. Such situations occur frequently in operating systems as different parts of the system manipulate resources, and multicore systems running multithreaded applications make the issue more important, since threads that share data run in parallel on different cores.
+
+2. The Critical-Section Problem
+Q1. What is the critical-section problem?
+Consider n processes {P0, P1, …, Pn−1}. Each has a segment of code, its critical section, in which it may change common variables, update a table, write a file and so on. When one process is in its critical section, no other may be in theirs. The problem is to design a protocol the processes use to cooperate. Each process must request permission to enter, in its entry section. The critical section may be followed by an exit section, and the rest is the remainder section. The general structure of process Pi is:
+do {
+    /* entry section */
+        /* critical section */
+    /* exit section */
+        /* remainder section */
+} while (true);
+
+Q2. What three requirements must a solution meet?
+1.	Mutual exclusion: if Pi is executing in its critical section, no other process can be in theirs.
+2.	Progress: if no process is in its critical section and some want to enter, only processes not in their remainder sections may take part in deciding who enters next, and that decision cannot be postponed indefinitely.
+3.	Bounded waiting: there is a limit on how many times other processes may enter their critical sections after a process has requested entry and before that request is granted.
+Each process is assumed to run at a nonzero speed, but nothing is assumed about the relative speeds of the n processes.
+
+Q3. Why do kernels have critical-section problems, and what are the two kernel approaches?
+Many kernel-mode processes can be active at once, so kernel code is subject to race conditions. For example, a kernel list of all open files must be modified when a file is opened or closed, and two processes opening files at the same time could cause a race. Other prone structures are those for memory allocation, process lists and interrupt handling. Kernel developers must make sure the OS is free of such races.
+•	Nonpreemptive kernel: a process in kernel mode cannot be preempted. It runs until it exits kernel mode, blocks or voluntarily yields the CPU. It is essentially free from kernel race conditions because only one process is active in the kernel at a time.
+•	Preemptive kernel: a process can be preempted while in kernel mode. It must be carefully designed to protect shared kernel data, which is especially hard on SMP systems where two kernel-mode processes can run simultaneously on different processors.
+A preemptive kernel may nonetheless be more responsive, since there is less risk that a kernel-mode process runs for an arbitrarily long time, and it is more suitable for real-time programming because a real-time process can preempt a process running in the kernel.
+
+3. Peterson’s Solution
+
+Q1. What is Peterson’s solution, and does it work on modern hardware?
+It is a classic software-based solution to the critical-section problem, restricted to two processes, P0 and P1, that alternate between critical and remainder sections. For Pi, Pj denotes the other process (j = 1 − i). Because modern architectures perform basic load and store instructions in ways that give no guarantees, the solution may not work on them. It is still presented because it is a good algorithmic description of meeting mutual exclusion, progress and bounded waiting.
+
+Q2. What data does it use, and what is the algorithm?
+The two processes share:
+int turn;
+boolean flag[2];
+turn says whose turn it is to enter (if turn == i, Pi may enter). flag[i] == true means Pi is ready to enter. The structure of Pi:
+do {
+    flag[i] = true;
+    turn = j;
+    while (flag[j] && turn == j)
+        ;
+    /* critical section */
+    flag[i] = false;
+    /* remainder section */
+} while (true);
+To enter, Pi sets flag[i] to true and then sets turn = j, offering the other process the chance to go first. If both try at once, turn is assigned both i and j at about the same time. Only one assignment lasts, the other is overwritten, and the final value of turn decides who enters first.
+
+Q3. Why does Peterson’s solution satisfy the three requirements?
+•	Mutual exclusion: Pi enters only if flag[j] == false or turn == i. If both were in their critical sections, flag[0] == flag[1] == true. P0 and P1 could not both have passed their while tests at about the same time, since turn is 0 or 1, not both. So one of them, say Pj, passed first, while Pi had to run at least one more statement (turn = j). At that time flag[j] == true and turn == j, and this persists while Pj is in its critical section. So Pi cannot enter.
+•	Progress and bounded waiting: Pi can be blocked only in the while loop with flag[j] == true and turn == j. If Pj is not ready, flag[j] == false and Pi enters. If Pj is ready and also in its while loop, turn is either i or j, and whoever it names enters. When Pj leaves, it resets flag[j] to false, letting Pi in. If Pj sets flag[j] to true again, it must also set turn = i. Since Pi does not change turn while waiting, Pi enters after at most one entry by Pj.
+
+4. Synchronization Hardware
+
+Q1. What is the idea behind hardware solutions, and why not simply disable interrupts?
+All the solutions that follow are based on locking, protecting critical regions with locks. On a single processor, the problem could be solved by preventing interrupts while a shared variable is modified, so the instruction sequence runs in order without preemption. Nonpreemptive kernels often do this. It is not feasible on multiprocessors: disabling interrupts is time consuming because the message goes to all processors, which delays entry into each critical section and lowers efficiency. It also affects a system clock that is kept updated by interrupts.
+Many modern systems instead provide special instructions that test and modify a word, or swap two words, atomically, as one uninterruptible unit. The chapter describes two abstractly: test_and_set() and compare_and_swap().
+Q2. How does test_and_set() give mutual exclusion?
+The instruction is executed atomically. If two are executed simultaneously on different CPUs, they run sequentially in some arbitrary order. It returns the old value and sets the target to true:
+boolean test_and_set(boolean *target) {
+    boolean rv = *target;
+    *target = true;
+    return rv;
+}
+Mutual exclusion uses a shared boolean lock, initialized to false:
+do {
+    while (test_and_set(&lock))
+        ; /* do nothing */
+    /* critical section */
+    lock = false;
+    /* remainder section */
+} while (true);
+
+Q3. How does compare_and_swap() work?
+It operates on three operands and is also atomic. It sets value to new_value only if *value == expected, and it always returns the original value:
+int compare_and_swap(int *value, int expected, int new_value) {
+    int temp = *value;
+    if (*value == expected)
+        *value = new_value;
+    return temp;
+}
+Mutual exclusion with a global lock initialized to 0:
+do {
+    while (compare_and_swap(&lock, 0, 1) != 0)
+        ; /* do nothing */
+    /* critical section */
+    lock = 0;
+    /* remainder section */
+} while (true);
+The first process to call it sets lock to 1 and enters, because the original value matched the expected 0. Later calls fail because lock is no longer 0. On exit the process sets lock back to 0.
+
+Q4. Do these two algorithms satisfy all the requirements? How do we get bounded waiting?
+They satisfy mutual exclusion but not bounded waiting. The chapter’s Figure 5.7 gives an algorithm using test_and_set() that satisfies all requirements. The shared data, all initialized to false, are:
+boolean waiting[n];
+boolean lock;
+Process Pi:
+do {
+    waiting[i] = true;
+    key = true;
+    while (waiting[i] && key)
+        key = test_and_set(&lock);
+    waiting[i] = false;
+    /* critical section */
+    j = (i + 1) % n;
+    while ((j != i) && !waiting[j])
+        j = (j + 1) % n;
+    if (j == i)
+        lock = false;
+    else
+        waiting[j] = false;
+    /* remainder section */
+} while (true);
+•	Mutual exclusion: Pi enters only if waiting[i] == false or key == false. key becomes false only when test_and_set() runs, and the first process to run it finds key == false, so all others wait. waiting[i] becomes false only when another process leaves its critical section, and only one waiting[i] is set to false.
+•	Progress: the same argument applies, since an exiting process sets either lock or waiting[j] to false, and both let a waiting process proceed.
+•	Bounded waiting: on leaving, a process scans waiting in the cyclic order (i + 1, i + 2, …, n − 1, 0, …, i − 1) and hands entry to the first process with waiting[j] == true. So any waiting process enters within n − 1 turns.
+
+5. Mutex Locks
+
+Q1. What is a mutex lock?
+The hardware solutions are complicated and generally not available to application programmers, so OS designers build software tools. The simplest is the mutex lock (mutex is short for mutual exclusion). A process must acquire the lock before its critical section and releases it on exit:
+do {
+    acquire lock
+        critical section
+    release lock
+        remainder section
+} while (true);
+The lock has a boolean available. If the lock is available, acquire() succeeds and the lock becomes unavailable. A process trying to acquire an unavailable lock is blocked until it is released:
+acquire() {
+    while (!available)
+        ; /* busy wait */
+    available = false;
+}
+
+release() {
+    available = true;
+}
+Calls to acquire() and release() must be atomic, so mutex locks are often built on the hardware mechanisms above.
+
+Q2. What is a spinlock, and when is it useful?
+The implementation above needs busy waiting: a process that wants to enter while another is in its critical section loops continuously in acquire(). This kind of mutex lock is therefore called a spinlock, because the process “spins” waiting for the lock. The same issue appears in the test_and_set() and compare_and_swap() examples.
+•	Drawback: on a single CPU shared by many processes, busy waiting wastes cycles that another process could use productively.
+•	Advantage: no context switch is needed when a process must wait for the lock, and a context switch may take considerable time. So spinlocks are useful when locks are expected to be held for short times. They are often used on multiprocessors, where one thread spins on one processor while another thread runs its critical section on another.
+
+6. Semaphores
+Q1. What is a semaphore?
+A semaphore S is an integer variable that, apart from initialization, is accessed only through two standard atomic operations, wait() (originally P, from the Dutch proberen, “to test”) and signal() (originally V, from verhogen, “to increment”). Semaphores are more robust than mutex locks and let processes synchronize in more sophisticated ways. The classical definitions are:
+wait(S) {
+    while (S <= 0)
+        ; // busy wait
+    S--;
+}
+
+signal(S) {
+    S++;
+}
+All changes to the semaphore’s value must be indivisible: when one process modifies it, no other can modify it at the same time. For wait(S), both the test (S <= 0) and the decrement (S--) must run without interruption.
+
+Q2. What are counting and binary semaphores, and what are they used for?
+•	Counting semaphore: its value ranges over an unrestricted domain. It controls access to a resource with a finite number of instances. It is initialized to the number of available resources. A process calls wait() to use one (decrementing the count) and signal() to release it (incrementing the count). When the count reaches 0, all resources are in use and further processes block until it is greater than 0.
+•	Binary semaphore: its value is only 0 or 1, so it behaves like a mutex lock. On systems without mutex locks, it can provide mutual exclusion.
+Semaphores also solve ordering problems. To make statement S2 in P2 run only after statement S1 in P1, share a semaphore synch initialized to 0:
+/* P1 */                /* P2 */
+S1;                     wait(synch);
+signal(synch);          S2;
+Because synch is 0, P2 reaches S2 only after P1 has run S1 and called signal(synch).
+
+Q3. How is a semaphore implemented without busy waiting?
+Instead of spinning, a process that finds the value not positive blocks itself. block() puts it in a waiting queue attached to the semaphore and switches its state to waiting, and control goes to the CPU scheduler. When another process calls signal(), wakeup() moves one blocked process from waiting to ready and into the ready queue. (The CPU may or may not switch to it, depending on the scheduling algorithm.) A semaphore becomes a value plus a list of waiting processes:
+typedef struct {
+    int value;
+    struct process *list;
+} semaphore;
+
+wait(semaphore *S) {
+    S->value--;
+    if (S->value < 0) {
+        add this process to S->list;
+        block();
+    }
+}
+
+signal(semaphore *S) {
+    S->value++;
+    if (S->value <= 0) {
+        remove a process P from S->list;
+        wakeup(P);
+    }
+}
+block() suspends the calling process and wakeup(P) resumes the blocked process P. Both are basic system calls provided by the OS.
+•	Negative values: here the value can be negative, and its magnitude is the number of processes waiting. This comes from decrementing before testing. Under the classical busy-waiting definition the value is never negative.
+•	The waiting list: it can be a link field in each PCB, and a FIFO queue with head and tail pointers ensures bounded waiting. Correct use of semaphores does not depend on the queueing strategy.
+
+Q4. How are wait() and signal() made atomic?
+No two processes may execute wait() or signal() on the same semaphore at once, which is itself a critical-section problem. On a single processor, inhibit interrupts while the operations run, so instructions from different processes cannot interleave. On a multiprocessor, disabling interrupts on every processor is difficult and hurts performance, so SMP systems use alternatives such as compare_and_swap() or spinlocks.
+Busy waiting is not completely eliminated. It has moved from the entry section of application programs to the critical sections of wait() and signal(), which are short (if properly coded, no more than about ten instructions), so the section is almost never occupied and busy waiting is rare and brief. Application critical sections may last minutes or hours or be almost always occupied, and there busy waiting would be extremely inefficient.
+
+Q5. What are deadlock and starvation with semaphores?
+A deadlock occurs when two or more processes wait indefinitely for an event that only one of the waiting processes can cause, here a signal(). Take P0 and P1 with semaphores S and Q, both 1:
+/* P0 */            /* P1 */
+wait(S);            wait(Q);
+wait(Q);            wait(S);
+  ...                 ...
+signal(S);          signal(Q);
+signal(Q);          signal(S);
+If P0 runs wait(S) and P1 runs wait(Q), then P0’s wait(Q) must wait for P1’s signal(Q), and P1’s wait(S) must wait for P0’s signal(S). Neither can happen, so they are deadlocked. A set of processes is deadlocked when every process in the set waits for an event that only another process in the set can cause (Chapter 7 covers this).
+Starvation (indefinite blocking) is when processes wait indefinitely within the semaphore. It can occur if processes are removed from the semaphore’s list in LIFO order.
+
+Q6. What is priority inversion, and how is it solved?
+It arises when a higher-priority process needs kernel data, usually protected by a lock, that a lower-priority process (or a chain of them) is using, so it must wait. It gets worse if the lower-priority process is preempted by another process of higher priority. With three processes L < M < H: H needs resource R held by L. If M becomes runnable and preempts L, then M, a lower-priority process than H, indirectly affects how long H waits for L to release R.
+It occurs only with more than two priorities, so one fix is to have only two, which is not enough for most general-purpose operating systems. The usual solution is a priority-inheritance protocol: every process accessing a resource needed by a higher-priority process inherits that higher priority until it finishes with the resource, then reverts. L would temporarily inherit H’s priority, so M could not preempt it, and when L releases R, H (not M) runs next.
+
+7. Classic Problems of Synchronization
+These problems are used to test nearly every newly proposed synchronization scheme. The solutions use semaphores because that is the traditional presentation, but real implementations could use mutex locks in place of binary semaphores.
+
+Q1. How is the bounded-buffer problem solved with semaphores?
+The pool has n buffers, each holding one item. The producer and consumer share:
+int n;
+semaphore mutex = 1;
+semaphore empty = n;
+semaphore full = 0;
+•	mutex gives mutual exclusion for access to the buffer pool.
+•	empty counts empty buffers (initially n).
+•	full counts full buffers (initially 0).
+Producer:
+do {
+    /* produce an item in next_produced */
+    wait(empty);
+    wait(mutex);
+    /* add next_produced to the buffer */
+    signal(mutex);
+    signal(full);
+} while (true);
+Consumer:
+do {
+    wait(full);
+    wait(mutex);
+    /* remove an item from buffer to next_consumed */
+    signal(mutex);
+    signal(empty);
+    /* consume the item in next_consumed */
+} while (true);
+The code is symmetric: the producer produces full buffers for the consumer, or the consumer produces empty buffers for the producer.
+
+Q2. What is the readers–writers problem and its variations?
+A database is shared among concurrent processes. Readers only read it. Writers read and write. Two readers at once cause no harm, but a writer with any other process (reader or writer) can cause chaos, so writers need exclusive access while writing. The variations involve priorities:
+•	First readers–writers problem: no reader waits unless a writer has already obtained permission to use the object. No reader should wait for other readers merely because a writer is waiting. Writers may starve.
+•	Second readers–writers problem: once a writer is ready, it writes as soon as possible. If a writer is waiting, no new readers may start. Readers may starve.
+
+Q3. How is the first readers–writers problem solved?
+Shared data:
+semaphore rw_mutex = 1;
+semaphore mutex = 1;
+int read_count = 0;
+rw_mutex is shared by readers and writers and gives writers mutual exclusion. It is also used by the first reader to enter and the last to leave, but not by readers who enter or leave while other readers are inside. mutex protects updates to read_count, which counts the processes currently reading.
+Writer:
+do {
+    wait(rw_mutex);
+    /* writing is performed */
+    signal(rw_mutex);
+} while (true);
+Reader:
+do {
+    wait(mutex);
+    read_count++;
+    if (read_count == 1)
+        wait(rw_mutex);
+    signal(mutex);
+    /* reading is performed */
+    wait(mutex);
+    read_count--;
+    if (read_count == 0)
+        signal(rw_mutex);
+    signal(mutex);
+} while (true);
+If a writer is in the critical section and n readers are waiting, one reader is queued on rw_mutex and n − 1 are queued on mutex. When a writer calls signal(rw_mutex), either the waiting readers or one waiting writer may resume, and the scheduler chooses.
+
+Q4. What are reader–writer locks, and when are they useful?
+The solution is generalized into reader–writer locks on some systems. A process requests the lock in read mode to only read, or in write mode to modify the data. Many processes may hold it in read mode at once, but only one may hold it for writing. They are most useful:
+•	in applications where it is easy to tell which processes only read and which only write;
+•	in applications with more readers than writers, because these locks need more overhead to set up than semaphores or mutex locks, and the extra concurrency from multiple readers pays for it.
+
+Q5. What is the dining-philosophers problem?
+Five philosophers think and eat. They share a circular table with five chairs, a bowl of rice in the center and five single chopsticks. A thinking philosopher does not interact with others. A hungry one tries to pick up the two chopsticks nearest her (left and right), one at a time, and cannot take one already held by a neighbor. With both chopsticks she eats without releasing them, then puts both down and thinks again.
+The problem is classic not for practical importance but because it represents the need to allocate several resources among several processes without deadlock or starvation.
+
+Q6. Why is the simple semaphore solution rejected, and what remedies exist?
+Represent each chopstick with a semaphore, all initialized to 1:
+semaphore chopstick[5];
+Philosopher i:
+do {
+    wait(chopstick[i]);
+    wait(chopstick[(i + 1) % 5]);
+    /* eat for awhile */
+    signal(chopstick[i]);
+    signal(chopstick[(i + 1) % 5]);
+    /* think for awhile */
+} while (true);
+This guarantees no two neighbors eat at once, but it can deadlock. If all five get hungry together and each grabs her left chopstick, every chopstick value becomes 0, and each waits forever for her right one. Possible remedies:
+•	allow at most four philosophers at the table at once;
+•	allow a philosopher to pick up chopsticks only if both are available (picking them up in a critical section);
+•	use an asymmetric solution: odd-numbered philosophers pick up the left chopstick first and then the right, and even-numbered ones pick up the right first and then the left.
+A deadlock-free solution does not necessarily remove starvation, and any satisfactory solution must guard against a philosopher starving. Section 5.8 gives a deadlock-free monitor solution.
+
+8. Monitors
+Q1. Why do we need monitors when we have semaphores?
+Semaphores are convenient but their incorrect use produces timing errors that are hard to detect, since they occur only for particular execution sequences, which do not always happen. These errors can arise even from one badly behaved process, from an honest mistake or an uncooperative programmer. For the semaphore mutex initialized to 1, correct use is wait(mutex) before and signal(mutex) after the critical section. Three mistakes:
+/* 1. Order interchanged: several processes may be in the critical section */
+signal(mutex);
+    ... critical section ...
+wait(mutex);
+
+/* 2. signal replaced by wait: deadlock */
+wait(mutex);
+    ... critical section ...
+wait(mutex);
+
+/* 3. wait or signal (or both) omitted: mutual exclusion violated or deadlock */
+To deal with such errors, researchers developed high-level language constructs. The fundamental one is the monitor type.
+
+Q2. What is a monitor?
+A monitor type is an abstract data type (ADT) that includes programmer-defined operations provided with mutual exclusion inside the monitor. An ADT encapsulates data together with functions that operate on it, independent of any specific implementation. The monitor also declares the variables that define the state of an instance, and the bodies of the functions that operate on them. Its syntax:
+monitor monitor_name {
+    /* shared variable declarations */
+
+    function P1(...) { ... }
+    function P2(...) { ... }
+    ...
+    function Pn(...) { ... }
+
+    initialization_code(...) { ... }
+}
+A function in the monitor can access only variables declared locally in the monitor and its own parameters, and the monitor’s local variables can be accessed only by its local functions. The monitor ensures that only one process at a time is active within it, so the programmer does not code that constraint explicitly. This is not powerful enough for every synchronization scheme, so monitors add the condition construct.
+
+Q3. What are condition variables, and what happens on signal()?
+A programmer needing a custom scheme defines variables of type condition:
+condition x, y;
+Only wait() and signal() can be invoked on them. x.wait() suspends the invoking process until another process calls x.signal(). x.signal() resumes exactly one suspended process, and if none is suspended it has no effect: the state of x is as if it had never been executed. This differs from a semaphore’s signal(), which always changes the semaphore’s state.
+If process P calls x.signal() while process Q is suspended on x, then letting Q resume would put both active in the monitor, so one must wait. There are two options:
+•	Signal and wait: P waits until Q leaves the monitor or waits for another condition.
+•	Signal and continue: Q waits until P leaves the monitor or waits for another condition.
+There are arguments for each. Signal-and-continue seems more reasonable because P was already running in the monitor. But if P continues, the condition Q was waiting for may no longer hold by the time Q resumes. Concurrent Pascal chose a compromise: when P signals, it immediately leaves the monitor, so Q resumes at once. Java and C# have adopted monitors, and Erlang provides concurrency support through a similar mechanism.
+
+Q4. How do monitors solve the dining-philosophers problem?
+This deadlock-free solution lets a philosopher pick up chopsticks only if both are available. A philosopher is in one of three states, and philosopher i may set state[i] = EATING only if neither neighbor is eating: state[(i+4) % 5] != EATING and state[(i+1) % 5] != EATING. A condition self[5] lets a hungry philosopher delay herself when she cannot get both chopsticks.
+monitor DiningPhilosophers {
+    enum {THINKING, HUNGRY, EATING} state[5];
+    condition self[5];
+
+    void pickup(int i) {
+        state[i] = HUNGRY;
+        test(i);
+        if (state[i] != EATING)
+            self[i].wait();
+    }
+
+    void putdown(int i) {
+        state[i] = THINKING;
+        test((i + 4) % 5);
+        test((i + 1) % 5);
+    }
+
+    void test(int i) {
+        if ((state[(i + 4) % 5] != EATING) &&
+            (state[i] == HUNGRY) &&
+            (state[(i + 1) % 5] != EATING)) {
+            state[i] = EATING;
+            self[i].signal();
+        }
+    }
+
+    initialization_code() {
+        for (int i = 0; i < 5; i++)
+            state[i] = THINKING;
+    }
+}
+Each philosopher calls pickup() before eating (which may suspend her) and putdown() after:
+DiningPhilosophers.pickup(i);
+    ... eat ...
+DiningPhilosophers.putdown(i);
+This ensures no two neighbors eat simultaneously and no deadlock occurs, but a philosopher can still starve. The text leaves a starvation-free solution as an exercise.
+
+Q5. How can a monitor be implemented with semaphores?
+For each monitor there is a semaphore mutex (initialized to 1). A process executes wait(mutex) before entering the monitor and signal(mutex) after leaving. Because a signaling process must wait until the resumed process leaves or waits, a semaphore next (initialized to 0) lets signalers suspend themselves, and an integer next_count counts the processes suspended on next. Each external function F becomes:
+wait(mutex);
+    ... body of F ...
+if (next_count > 0)
+    signal(next);
+else
+    signal(mutex);
+This ensures mutual exclusion in the monitor. For each condition x there is a semaphore x_sem and an integer x_count, both initialized to 0.
+x.wait():
+x_count++;
+if (next_count > 0)
+    signal(next);
+else
+    signal(mutex);
+wait(x_sem);
+x_count--;
+x.signal():
+if (x_count > 0) {
+    next_count++;
+    signal(x_sem);
+    wait(next);
+    next_count--;
+}
+This works for the monitor definitions of both Hoare and Brinch-Hansen. Sometimes the generality is unnecessary and efficiency can be improved significantly (the text’s Exercise 5.30).
+
+Q6. In what order are processes resumed within a monitor, and what is the conditional wait?
+If several processes are suspended on condition x and x.signal() runs, which resumes? A simple answer is FCFS, so the longest-waiting process goes first. Often that is inadequate, so the conditional-wait construct is used:
+x.wait(c);
+c is an integer expression evaluated when wait() runs. Its value, the priority number, is stored with the suspended process’s name. When x.signal() runs, the process with the smallest priority number resumes next.
+The ResourceAllocator monitor allocates a single resource among competing processes. Each process states the maximum time it plans to use the resource, and the monitor gives it to the process with the shortest request:
+monitor ResourceAllocator {
+    boolean busy;
+    condition x;
+
+    void acquire(int time) {
+        if (busy)
+            x.wait(time);
+        busy = true;
+    }
+
+    void release() {
+        busy = false;
+        x.signal();
+    }
+
+    initialization_code() {
+        busy = false;
+    }
+}
+A process must use it in this sequence, where R is an instance of ResourceAllocator:
+R.acquire(t);
+    ... access the resource ...
+R.release();
+
+Q7. What can still go wrong with monitors?
+The monitor cannot guarantee that access sequence is observed. Problems that can occur:
+•	a process accesses the resource without first getting permission;
+•	a process never releases the resource after being granted access;
+•	a process releases a resource it never requested;
+•	a process requests the same resource twice without releasing it.
+These are the same kind of difficulties that motivated monitors: instead of worrying about correct use of semaphores, we must now worry about correct use of higher-level programmer-defined operations, which the compiler can no longer check. Putting the resource-access operations inside the monitor would make scheduling follow the built-in monitor algorithm rather than the one we coded.
+To guarantee correctness, two conditions must be checked: user processes must always call the monitor in the correct sequence, and no uncooperative process may bypass the monitor’s mutual-exclusion gateway and access the shared resource directly. That inspection may be possible for a small, static system but is not reasonable for a large or dynamic one. The access-control problem can be solved only with the additional mechanisms of Chapter 14
